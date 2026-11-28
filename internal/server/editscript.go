@@ -51,13 +51,24 @@ func isValidColorFilter(f string) bool {
 // and returns HTTP 200 echoing back appliedPlan.
 func (s *Server) handleEditScript(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
+	rawBody, err := readRequestBodyLimited(w, r, 2<<20)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "Gagal membaca body edit-script")
+		return
+	}
+	idemKey := buildIdempotencyKey(p.ID, r.Method, r.URL.Path, r.Header.Get("Idempotency-Key"), rawBody)
+	if existing, ok := s.lookupIdempotentJob(idemKey); ok {
+		w.Header().Set("X-Idempotent-Replay", "true")
+		writeJSON(w, http.StatusOK, existing)
+		return
+	}
 	if err := s.checkMemberQueueLimit(p); err != nil {
 		writeErr(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
 
 	var req EditScriptRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(rawBody, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "Format JSON edit-script tidak valid")
 		return
 	}
@@ -415,6 +426,7 @@ func (s *Server) handleEditScript(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.idempotency.set(idemKey, job.ID)
 
 	s.Broker.Log("edit-script", "info", fmt.Sprintf("🎬 Edit-Script '%s' (%d segmen) masuk antrean oleh %s (%s)", job.Title, len(segments), p.Name, p.Via))
 

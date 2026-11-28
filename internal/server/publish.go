@@ -22,6 +22,22 @@ type publishKitOverride struct {
 	ReelsCaption      string `json:"reelsCaption,omitempty"`
 }
 
+// effectiveWatermarkApplied returns true when a clip has watermark stamped during initial render
+// OR during a completed post-edit pass with watermark enabled (covers 2-step clean-render + post-edit recipe).
+func effectiveWatermarkApplied(job *model.RenderJob) bool {
+	if job == nil {
+		return false
+	}
+	if job.Compliance.WatermarkApplied {
+		return true
+	}
+	if job.JobType == "post_edit" && job.Status == "done" &&
+		job.PostEditOpts != nil && job.PostEditOpts.Watermark != nil && job.PostEditOpts.Watermark.Enabled {
+		return true
+	}
+	return false
+}
+
 // buildPublishKitForJob generates TikTok + YouTube Shorts (<=100 chars title) + Instagram Reels copy
 // plus the 4-point MotionKlip SOP PublishChecklist, strictly rejecting campaign forbidden words.
 func (s *Server) buildPublishKitForJob(job *model.RenderJob, ov *publishKitOverride) (*model.PublishKit, error) {
@@ -176,7 +192,7 @@ func (s *Server) buildPublishKitForJob(job *model.RenderJob, ov *publishKitOverr
 	// 4-point SOP Publish Checklist (verify ALL campaign hashtags & social mentions across all 3 platforms!)
 	wmReq := camp != nil && camp.Watermark.Enabled
 	outroReq := camp != nil && camp.Outro.Enabled
-	wmOK := !wmReq || job.Compliance.WatermarkApplied
+	wmOK := !wmReq || effectiveWatermarkApplied(job)
 	outroOK := !outroReq || (job.Compliance.OutroApplied && job.Compliance.OutroClean)
 	forbOK := true
 	creditHashOK := true

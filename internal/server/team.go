@@ -198,8 +198,8 @@ func isRoleAllowed(p model.Principal, method, path string) bool {
 				strings.HasSuffix(path, "/analytics/sync") {
 				return true
 			}
-			// Only QC (and Owner) can Approve / Reject clips in Review or Mark Clips Posted Manually!
-			if p.Role == "qc" && (strings.HasSuffix(path, "/review") || path == "/api/jobs/review/batch" || strings.HasSuffix(path, "/mark-posted")) {
+			// Only QC (and Owner) can Approve / Reject clips in Review, Archive clips, or Mark Clips Posted Manually!
+			if p.Role == "qc" && (strings.HasSuffix(path, "/review") || path == "/api/jobs/review/batch" || strings.HasSuffix(path, "/mark-posted") || strings.HasSuffix(path, "/archive")) {
 				return true
 			}
 		}

@@ -63,9 +63,13 @@ type inventoryItem struct {
 	OutputFile      string    `json:"outputFile,omitempty"`
 	FileSizeBytes   int64     `json:"fileSizeBytes"`
 	FinalDuration   float64   `json:"finalDuration"`
-	AspectRatio     string    `json:"aspectRatio"`
-	PostedPlatforms []string  `json:"postedPlatforms,omitempty"`
-	CreatedAt       time.Time `json:"createdAt"`
+	AspectRatio     string     `json:"aspectRatio"`
+	PostedPlatforms []string   `json:"postedPlatforms,omitempty"`
+	Archived        bool       `json:"archived,omitempty"`
+	PurgedAt        *time.Time `json:"purgedAt,omitempty"`
+	PurgeProtected  bool       `json:"purgeProtected,omitempty"`
+	PurgeEligibleAt *time.Time `json:"purgeEligibleAt,omitempty"`
+	CreatedAt       time.Time  `json:"createdAt"`
 }
 
 type publishableQueueItem struct {
@@ -84,6 +88,7 @@ type publishableQueueItem struct {
 	AspectRatio        string            `json:"aspectRatio"`
 	Format             string            `json:"format"`
 	DownloadURL        string            `json:"downloadUrl"`
+	OutputDownloadURL  string            `json:"outputDownloadUrl,omitempty"`
 	VideoURL           string            `json:"videoUrl"`
 	CoverURL           string            `json:"coverUrl,omitempty"`
 	CoverFrameURL      string            `json:"coverFrameUrl,omitempty"`
@@ -95,6 +100,9 @@ type publishableQueueItem struct {
 	WatermarkApplied   bool              `json:"watermarkApplied"`
 	OutroClean         bool              `json:"outroClean"`
 	ReadyToPost        bool              `json:"readyToPost"`
+	Archived           bool              `json:"archived,omitempty"`
+	PurgeProtected     bool              `json:"purgeProtected,omitempty"`
+	PurgeEligibleAt    *time.Time        `json:"purgeEligibleAt,omitempty"`
 	PostedPlatforms    []string          `json:"postedPlatforms"`
 	RemainingPlatforms []string          `json:"remainingPlatforms"`
 	TotalRecordedViews int64             `json:"totalRecordedViews"`
@@ -261,6 +269,7 @@ func (s *Server) handleGetInventory(w http.ResponseWriter, r *http.Request) {
 			reasonCounts[lk]++
 		}
 
+		purgeAt, purgeProt := computeJobPurgeMeta(j, s.Store.GetSettings())
 		items = append(items, inventoryItem{
 			ID:              j.ID,
 			JobID:           j.ID,
@@ -280,6 +289,10 @@ func (s *Server) handleGetInventory(w http.ResponseWriter, r *http.Request) {
 			FinalDuration:   j.FinalDuration,
 			AspectRatio:     inferJobAspectRatio(j),
 			PostedPlatforms: postedPlats,
+			Archived:        j.Archived,
+			PurgedAt:        j.PurgedAt,
+			PurgeProtected:  purgeProt,
+			PurgeEligibleAt: purgeAt,
 			CreatedAt:       j.CreatedAt,
 		})
 	}
@@ -410,10 +423,14 @@ func (s *Server) handleListPublishable(w http.ResponseWriter, r *http.Request) {
 			peekURL = fmt.Sprintf("/api/jobs/%s/peek", j.ID)
 		}
 
+		wmApplied := effectiveWatermarkApplied(j)
 		readyToPost := true
 		if j.PublishKit != nil {
-			readyToPost = j.PublishKit.Checklist.ReadyToPost
+			chk := j.PublishKit.Checklist
+			wmOK := chk.WatermarkOK || wmApplied
+			readyToPost = wmOK && chk.OutroCleanOK && chk.ForbiddenCleanOK && chk.CreditHashtagsOK
 		}
+		purgeAt, purgeProt := computeJobPurgeMeta(j, s.Store.GetSettings())
 
 		items = append(items, publishableQueueItem{
 			ID:                 j.ID,
@@ -431,6 +448,7 @@ func (s *Server) handleListPublishable(w http.ResponseWriter, r *http.Request) {
 			AspectRatio:        aspect,
 			Format:             aspect,
 			DownloadURL:        fmt.Sprintf("/api/jobs/%s/video?download=1", j.ID),
+			OutputDownloadURL:  fmt.Sprintf("/api/jobs/%s/download", j.ID),
 			VideoURL:           fmt.Sprintf("/api/jobs/%s/video", j.ID),
 			CoverURL:           coverURL,
 			CoverFrameURL:      coverURL,
@@ -439,9 +457,12 @@ func (s *Server) handleListPublishable(w http.ResponseWriter, r *http.Request) {
 			PostCaption:        j.PostCaption,
 			HashtagLine:        j.HashtagLine,
 			PublishKit:         j.PublishKit,
-			WatermarkApplied:   j.Compliance.WatermarkApplied,
+			WatermarkApplied:   wmApplied,
 			OutroClean:         j.Compliance.OutroClean,
 			ReadyToPost:        readyToPost,
+			Archived:           j.Archived,
+			PurgeProtected:     purgeProt,
+			PurgeEligibleAt:    purgeAt,
 			PostedPlatforms:    posted,
 			RemainingPlatforms: remaining,
 			TotalRecordedViews: totalViews,

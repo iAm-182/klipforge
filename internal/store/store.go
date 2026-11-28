@@ -607,7 +607,9 @@ func (s *Store) DiskStats() model.DiskStats {
 	return GetDiskStats(outDir, s.DataDir, cfg.MinFreeDiskGB)
 }
 
-// CleanupStorage removes temp render directories and optionally removes non-approved rendered MP4 files older than olderThanDays.
+// CleanupStorage removes temp render directories and optionally purges output MP4 files older than olderThanDays.
+// Approved clips are NEVER purged unless ApprovedRetentionDays > 0 is explicitly configured; archived clips are always protected.
+// Purged jobs retain a metadata tombstone (PurgedAt/PurgeReason) so GET /api/jobs/{id}/download can return 410 Gone + purge date.
 func (s *Store) CleanupStorage(olderThanDays int) (deletedFiles int, freedBytes int64) {
 	// 1. Always wipe stale data/tmp directories
 	tmpRoot := filepath.Join(s.DataDir, "tmp")
@@ -621,30 +623,53 @@ func (s *Store) CleanupStorage(olderThanDays int) (deletedFiles int, freedBytes 
 		}
 	}
 
-	// 2. Optionally prune old unapproved output clips older than olderThanDays
-	if olderThanDays > 0 {
-		cutoff := time.Now().Add(-time.Duration(olderThanDays) * 24 * time.Hour)
-		s.mu.Lock()
+	// 2. Optionally prune old output clips while protecting approved & archived clips
+	s.mu.Lock()
+	approvedDays := s.settings.ApprovedRetentionDays
+	now := time.Now()
+	if olderThanDays > 0 || approvedDays > 0 {
+		nonApprovedCutoff := now.Add(-time.Duration(olderThanDays) * 24 * time.Hour)
+		approvedCutoff := now.Add(-time.Duration(approvedDays) * 24 * time.Hour)
 		changed := false
 		for id, j := range s.jobs {
-			if j.ReviewStatus == "approved" {
+			if j.Archived || j.PurgedAt != nil {
 				continue
 			}
-			if j.Status == "done" && j.OutputPath != "" && j.CreatedAt.Before(cutoff) {
-				if fi, err := os.Stat(j.OutputPath); err == nil {
-					freedBytes += fi.Size()
-				}
-				s.removeJobArtifactsLocked(id, j)
-				delete(s.jobs, id)
-				deletedFiles++
-				changed = true
+			if j.Status != "done" || j.OutputPath == "" {
+				continue
 			}
+			shouldPurge := false
+			reason := "retention"
+			if j.ReviewStatus == "approved" {
+				if approvedDays > 0 && j.CreatedAt.Before(approvedCutoff) {
+					shouldPurge = true
+					reason = "approved_retention"
+				}
+			} else if olderThanDays > 0 && j.CreatedAt.Before(nonApprovedCutoff) {
+				shouldPurge = true
+				reason = "retention"
+			}
+			if !shouldPurge {
+				continue
+			}
+			if fi, err := os.Stat(j.OutputPath); err == nil {
+				freedBytes += fi.Size()
+			}
+			s.removeJobArtifactsLocked(id, j)
+			purgedAt := now
+			j.PurgedAt = &purgedAt
+			j.PurgeReason = reason
+			j.OutputPath = ""
+			j.PeekFramePath = ""
+			j.CoverFramePath = ""
+			deletedFiles++
+			changed = true
 		}
 		if changed {
 			_ = s.saveJobsLocked()
 		}
-		s.mu.Unlock()
 	}
+	s.mu.Unlock()
 	return deletedFiles, freedBytes
 }
 

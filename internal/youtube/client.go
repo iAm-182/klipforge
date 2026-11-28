@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -385,20 +387,83 @@ func (c *Client) GrabPreviewFrame(ctx context.Context, streamURL, thumbnailURL s
 	return fmt.Errorf("gagal mengambil preview frame")
 }
 
-// GrabFrameFromLocalFile extracts a frame from an already-downloaded local video.
-func (c *Client) GrabFrameFromLocalFile(ctx context.Context, localVideo string, seekSec float64, destJPG string) error {
-	if c.Deps.GetStatus().FFmpegPath == "" {
-		return fmt.Errorf("ffmpeg tidak ditemukan")
+// FrameGrabResult reports verified video frame bytes & MD5 extracted strictly from video media (never a poster/thumbnail).
+type FrameGrabResult struct {
+	Bytes    int64  `json:"bytes"`
+	MD5      string `json:"md5"`
+	IsPoster bool   `json:"isPoster"`
+	Source   string `json:"source"`
+}
+
+// GrabVideoFrameStrict extracts a real single video frame via FFmpeg using atomic write (.tmp -> rename).
+// Unlike GrabPreviewFrame, it NEVER falls back to downloading thumbnailURL/poster art.
+func (c *Client) GrabVideoFrameStrict(ctx context.Context, mediaSource string, seekSec float64, destJPG string) (FrameGrabResult, error) {
+	if strings.TrimSpace(mediaSource) == "" {
+		return FrameGrabResult{}, fmt.Errorf("sumber video kosong")
 	}
-	cmd := exec.CommandContext(ctx, c.Deps.GetStatus().FFmpegPath,
+	ffmpegPath := ""
+	if c.Deps != nil {
+		ffmpegPath = c.Deps.GetStatus().FFmpegPath
+	}
+	if ffmpegPath == "" {
+		if p, err := exec.LookPath("ffmpeg"); err == nil {
+			ffmpegPath = p
+		}
+	}
+	if ffmpegPath == "" {
+		return FrameGrabResult{}, fmt.Errorf("ffmpeg tidak ditemukan")
+	}
+	if seekSec < 0 {
+		seekSec = 0
+	}
+	if err := os.MkdirAll(filepath.Dir(destJPG), 0o755); err != nil {
+		return FrameGrabResult{}, err
+	}
+
+	tmpJPG := fmt.Sprintf("%s.tmp.%d.jpg", destJPG, time.Now().UnixNano())
+	defer os.Remove(tmpJPG)
+
+	fCtx, cancel := context.WithTimeout(ctx, 22*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(fCtx, ffmpegPath,
 		"-y", "-hide_banner", "-loglevel", "error",
 		"-ss", fmt.Sprintf("%.2f", seekSec),
-		"-i", localVideo,
+		"-i", mediaSource,
 		"-frames:v", "1",
-		"-q:v", "2",
-		destJPG,
+		"-q:v", "3",
+		tmpJPG,
 	)
-	return cmd.Run()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return FrameGrabResult{}, fmt.Errorf("ffmpeg gagal decode frame di %.2fs: %s", seekSec, msg)
+	}
+	raw, err := os.ReadFile(tmpJPG)
+	if err != nil {
+		return FrameGrabResult{}, fmt.Errorf("gagal membaca frame hasil decode: %w", err)
+	}
+	if len(raw) <= 1024 {
+		return FrameGrabResult{}, fmt.Errorf("frame di %.2fs kosong/terlalu kecil (%d bytes)", seekSec, len(raw))
+	}
+	sum := md5.Sum(raw)
+	if err := os.Rename(tmpJPG, destJPG); err != nil {
+		return FrameGrabResult{}, fmt.Errorf("gagal menyimpan frame secara atomik: %w", err)
+	}
+	return FrameGrabResult{
+		Bytes:    int64(len(raw)),
+		MD5:      hex.EncodeToString(sum[:]),
+		IsPoster: false,
+	}, nil
+}
+
+// GrabFrameFromLocalFile extracts a frame from an already-downloaded local video.
+func (c *Client) GrabFrameFromLocalFile(ctx context.Context, localVideo string, seekSec float64, destJPG string) error {
+	_, err := c.GrabVideoFrameStrict(ctx, localVideo, seekSec, destJPG)
+	return err
 }
 
 var ytDlpPctRe = regexp.MustCompile(`(\d{1,3}(?:\.\d+)?)%`)

@@ -51,8 +51,8 @@ func TestMCP_StreamableHTTP_RBACAndTools(t *testing.T) {
 	}
 	res2, _ := r2["result"].(map[string]interface{})
 	tools, _ := res2["tools"].([]interface{})
-	if len(tools) != 29 {
-		t.Fatalf("expected 29 MCP tools, got %d", len(tools))
+	if len(tools) != 30 {
+		t.Fatalf("expected 30 MCP tools, got %d", len(tools))
 	}
 	foundNew := map[string]bool{}
 	for _, raw := range tools {
@@ -71,6 +71,7 @@ func TestMCP_StreamableHTTP_RBACAndTools(t *testing.T) {
 		"klipforge_scan_livechat",
 		"klipforge_transcript_windows",
 		"klipforge_sample_storyboard",
+		"klipforge_get_frames",
 		"klipforge_inventory",
 		"klipforge_publishable_queue",
 		"klipforge_views_ledger",

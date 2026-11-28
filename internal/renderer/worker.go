@@ -391,6 +391,20 @@ func (wp *WorkerPool) EnqueuePostEdit(opts model.PostEditOptions) (*model.Render
 	optsCopy := opts
 	comp := srcJob.Compliance
 	comp.HasValueAdd = true
+	if opts.Watermark != nil && opts.Watermark.Enabled {
+		wmPath := strings.TrimSpace(opts.Watermark.FilePath)
+		if wmPath == "" && srcJob.CampaignID != "" {
+			if camp, ok := wp.Store.GetCampaign(srcJob.CampaignID); ok && camp != nil {
+				wmPath = camp.Watermark.FilePath
+			}
+		} else if wmPath != "" {
+			wmPath = filepath.Join(wp.Store.AssetsDir, filepath.Base(wmPath))
+		}
+		if wmPath != "" && fileExists(wmPath) {
+			comp.WatermarkApplied = true
+			comp.Warnings = filterOutWatermarkWarnings(comp.Warnings)
+		}
+	}
 
 	job := &model.RenderJob{
 		ID:           jobID,
@@ -1392,6 +1406,14 @@ func (wp *WorkerPool) processPostEditJob(workerID int, job *model.RenderJob) {
 			j.PeekFramePath = peekPath
 			j.PeekFrameURL = peekURL
 		}
+		if wmCfg != nil {
+			j.Compliance.WatermarkApplied = true
+			j.Compliance.Warnings = filterOutWatermarkWarnings(j.Compliance.Warnings)
+		}
+		if outroCfg != nil {
+			j.Compliance.OutroApplied = true
+			j.Compliance.OutroClean = true
+		}
 	}); ok {
 		job = updated
 		wp.Broker.Publish("job_update", updated)
@@ -1710,6 +1732,20 @@ func (wp *WorkerPool) failJob(job *model.RenderJob, errMsg string) {
 			fmt.Sprintf("Campaign: %s\nError: %s", job.CampaignName, errMsg),
 		)
 	}
+}
+
+func filterOutWatermarkWarnings(warnings []string) []string {
+	if len(warnings) == 0 {
+		return warnings
+	}
+	var out []string
+	for _, w := range warnings {
+		if strings.Contains(strings.ToLower(w), "watermark") {
+			continue
+		}
+		out = append(out, w)
+	}
+	return out
 }
 
 func evaluateCompliance(opts model.RenderOptions, camp *model.Campaign) model.ComplianceCheck {

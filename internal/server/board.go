@@ -178,8 +178,20 @@ func (s *Server) handleJobPeek(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "Frame peek belum tersedia untuk job ini")
 		return
 	}
+	f, err := os.Open(peekPath)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "Frame peek tidak dapat dibuka")
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		writeErr(w, http.StatusNotFound, "Frame peek tidak valid")
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "no-store")
-	http.ServeFile(w, r, peekPath)
+	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
 }
 
 func pathExists(p string) bool {

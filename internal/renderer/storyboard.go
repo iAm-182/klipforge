@@ -3,6 +3,8 @@ package renderer
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"os"
@@ -18,20 +20,28 @@ import (
 
 // StoryboardFrame describes one tile inside a generated contact-sheet JPEG.
 type StoryboardFrame struct {
-	Index    int     `json:"index"`
-	Sec      float64 `json:"sec"`
-	TimeText string  `json:"timeText"`
+	Index      int     `json:"index"`
+	Sec        float64 `json:"sec"`
+	TimeText   string  `json:"timeText"`
+	OK         bool    `json:"ok"`
+	IsOriginal bool    `json:"isOriginal"`
+	MD5        string  `json:"md5,omitempty"`
+	Bytes      int64   `json:"bytes,omitempty"`
+	Error      string  `json:"error,omitempty"`
 }
 
 // StoryboardResult describes the stitched contact-sheet JPEG produced for vision models & human visual scan.
 type StoryboardResult struct {
-	FilePath string            `json:"filePath"`
-	FileName string            `json:"fileName"`
-	Width    int               `json:"width"`
-	Height   int               `json:"height"`
-	Cols     int               `json:"cols"`
-	Rows     int               `json:"rows"`
-	Frames   []StoryboardFrame `json:"frames"`
+	FilePath                string            `json:"filePath"`
+	FileName                string            `json:"fileName"`
+	Width                   int               `json:"width"`
+	Height                  int               `json:"height"`
+	Cols                    int               `json:"cols"`
+	Rows                    int               `json:"rows"`
+	Frames                  []StoryboardFrame `json:"frames"`
+	FailedCount             int               `json:"failedCount"`
+	UniqueFrameCount        int               `json:"uniqueFrameCount"`
+	DuplicateFramesDetected bool              `json:"duplicateFramesDetected"`
 }
 
 // PickStoryboardTimestamps chooses representative frame timestamps either inside a requested [startSec, endSec]
@@ -231,6 +241,9 @@ func GenerateStoryboardContactSheet(
 		label string
 		path  string
 		ok    bool
+		md5   string
+		bytes int64
+		err   string
 	}
 	results := make([]extracted, len(timestamps))
 
@@ -247,55 +260,135 @@ func GenerateStoryboardContactSheet(
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
+			rawPath := filepath.Join(tmpDir, fmt.Sprintf("bare_%02d.jpg", idx))
 			outPath := filepath.Join(tmpDir, fmt.Sprintf("raw_%02d.jpg", idx))
 			label := formatStoryboardTime(t)
 			baseVF := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black",
 				thumbW, thumbH, thumbW, thumbH)
 
-			vf := baseVF
-			if fontPath != "" {
-				escLabel := strings.ReplaceAll(label, ":", `\:`)
-				boxW := 74
-				if len(label) > 5 {
-					boxW = 94
-				}
-				vf = fmt.Sprintf("%s,drawbox=x=6:y=6:w=%d:h=24:color=black@0.78:t=fill,drawtext=fontfile='%s':text='%s':fontcolor=#FFE600:fontsize=15:x=12:y=10",
-					baseVF, boxW, EscapeFFmpegFilterPath(fontPath), escLabel)
-			}
-
-			runGrab := func(filter string) bool {
+			// Step 1: Extract raw scaled video frame WITHOUT text overlay so MD5 reflects actual video content (anti-poster/duplicate check).
+			runBare := func() (string, int64, error) {
 				cctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 				defer cancel()
+				var stderr bytes.Buffer
 				cmd := exec.CommandContext(cctx, ffmpegPath,
 					"-y", "-hide_banner", "-loglevel", "error",
 					"-ss", fmt.Sprintf("%.2f", t),
 					"-i", mediaSource,
 					"-frames:v", "1",
-					"-vf", filter,
+					"-vf", baseVF,
 					"-q:v", "4",
-					outPath,
+					rawPath,
 				)
+				cmd.Stderr = &stderr
 				if err := cmd.Run(); err != nil {
-					return false
+					msg := strings.TrimSpace(stderr.String())
+					if msg == "" {
+						msg = err.Error()
+					}
+					return "", 0, fmt.Errorf("%s", msg)
 				}
-				fi, err := os.Stat(outPath)
-				return err == nil && fi.Size() > 200
+				rawBytes, err := os.ReadFile(rawPath)
+				if err != nil || len(rawBytes) <= 200 {
+					return "", 0, fmt.Errorf("frame kosong di %s", label)
+				}
+				sum := md5.Sum(rawBytes)
+				return hex.EncodeToString(sum[:]), int64(len(rawBytes)), nil
 			}
 
-			ok := runGrab(vf)
-			if !ok && vf != baseVF {
-				// Graceful fallback if ffmpeg lacks drawtext/libfreetype
-				ok = runGrab(baseVF)
+			frameMD5, frameSize, grabErr := runBare()
+			if grabErr == nil {
+				// Step 2: Optional timestamp label overlay on the verified raw frame
+				stamped := false
+				if fontPath != "" {
+					escLabel := strings.ReplaceAll(label, ":", `\:`)
+					boxW := 74
+					if len(label) > 5 {
+						boxW = 94
+					}
+					ovFilter := fmt.Sprintf("drawbox=x=6:y=6:w=%d:h=24:color=black@0.78:t=fill,drawtext=fontfile='%s':text='%s':fontcolor=#FFE600:fontsize=15:x=12:y=10",
+						boxW, EscapeFFmpegFilterPath(fontPath), escLabel)
+					cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					cmd := exec.CommandContext(cctx, ffmpegPath,
+						"-y", "-hide_banner", "-loglevel", "error",
+						"-i", rawPath,
+						"-vf", ovFilter,
+						"-frames:v", "1",
+						"-q:v", "4",
+						outPath,
+					)
+					err := cmd.Run()
+					cancel()
+					if err == nil {
+						if fi, serr := os.Stat(outPath); serr == nil && fi.Size() > 200 {
+							stamped = true
+						}
+					}
+				}
+				if !stamped {
+					_ = os.Rename(rawPath, outPath)
+				}
+				results[idx] = extracted{sec: t, label: label, path: outPath, ok: true, md5: frameMD5, bytes: frameSize}
+				return
 			}
-			results[idx] = extracted{sec: t, label: label, path: outPath, ok: ok}
+
+			// Failed frame -> render explicit dark-red ERROR placeholder tile (NEVER a poster/key-art!)
+			errVF := fmt.Sprintf("drawbox=x=0:y=0:w=%d:h=%d:color=#2a0f14:t=fill", thumbW, thumbH)
+			if fontPath != "" {
+				escText := strings.ReplaceAll("FRAME GAGAL "+label, ":", `\:`)
+				errVF = fmt.Sprintf("%s,drawtext=fontfile='%s':text='%s':fontcolor=#fca5a5:fontsize=15:x=(w-text_w)/2:y=(h-text_h)/2",
+					errVF, EscapeFFmpegFilterPath(fontPath), escText)
+			}
+			cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			cmd := exec.CommandContext(cctx, ffmpegPath,
+				"-y", "-hide_banner", "-loglevel", "error",
+				"-f", "lavfi", "-i", fmt.Sprintf("color=c=#2a0f14:s=%dx%d:d=0.1", thumbW, thumbH),
+				"-vf", errVF,
+				"-frames:v", "1",
+				"-q:v", "4",
+				outPath,
+			)
+			if cmd.Run() != nil {
+				// Bare fallback color tile if drawtext unavailable
+				c2, cancel2 := context.WithTimeout(ctx, 8*time.Second)
+				_ = exec.CommandContext(c2, ffmpegPath,
+					"-y", "-hide_banner", "-loglevel", "error",
+					"-f", "lavfi", "-i", fmt.Sprintf("color=c=#2a0f14:s=%dx%d:d=0.1", thumbW, thumbH),
+					"-frames:v", "1",
+					"-q:v", "4",
+					outPath,
+				).Run()
+				cancel2()
+			}
+			cancel()
+			results[idx] = extracted{sec: t, label: label, path: outPath, ok: false, err: grabErr.Error()}
 		}(i, sec)
 	}
 	wg.Wait()
 
 	var frames []StoryboardFrame
 	seqIdx := 0
+	okCount := 0
+	failedCount := 0
+	uniqueMD5 := make(map[string]bool)
+	minOKSec := math.MaxFloat64
+	maxOKSec := -1.0
 	for _, r := range results {
-		if !r.ok {
+		if r.ok {
+			okCount++
+			if r.md5 != "" {
+				uniqueMD5[r.md5] = true
+			}
+			if r.sec < minOKSec {
+				minOKSec = r.sec
+			}
+			if r.sec > maxOKSec {
+				maxOKSec = r.sec
+			}
+		} else {
+			failedCount++
+		}
+		if fi, serr := os.Stat(r.path); serr != nil || fi.Size() <= 100 {
 			continue
 		}
 		seqPath := filepath.Join(tmpDir, fmt.Sprintf("tile_%02d.jpg", seqIdx))
@@ -303,15 +396,21 @@ func GenerateStoryboardContactSheet(
 			continue
 		}
 		frames = append(frames, StoryboardFrame{
-			Index:    seqIdx,
-			Sec:      r.sec,
-			TimeText: r.label,
+			Index:      seqIdx,
+			Sec:        r.sec,
+			TimeText:   r.label,
+			OK:         r.ok,
+			IsOriginal: r.ok,
+			MD5:        r.md5,
+			Bytes:      r.bytes,
+			Error:      r.err,
 		})
 		seqIdx++
 	}
-	if len(frames) == 0 {
+	if okCount == 0 || len(frames) == 0 {
 		return nil, fmt.Errorf("gagal mengekstrak frame dari sumber video untuk storyboard")
 	}
+	dupDetected := okCount >= 2 && len(uniqueMD5) <= 1 && (maxOKSec-minOKSec) >= 5.0
 
 	if len(frames) < cols {
 		cols = len(frames)
@@ -351,13 +450,16 @@ func GenerateStoryboardContactSheet(
 	outW := cols*thumbW + (cols+1)*margin
 	outH := rows*thumbH + (rows+1)*margin
 	return &StoryboardResult{
-		FilePath: destJPG,
-		FileName: filepath.Base(destJPG),
-		Width:    outW,
-		Height:   outH,
-		Cols:     cols,
-		Rows:     rows,
-		Frames:   frames,
+		FilePath:                destJPG,
+		FileName:                filepath.Base(destJPG),
+		Width:                   outW,
+		Height:                  outH,
+		Cols:                    cols,
+		Rows:                    rows,
+		Frames:                  frames,
+		FailedCount:             failedCount,
+		UniqueFrameCount:        len(uniqueMD5),
+		DuplicateFramesDetected: dupDetected,
 	}, nil
 }
 

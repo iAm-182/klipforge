@@ -694,6 +694,9 @@ type RenderJob struct {
 	CreatedBy      string             `json:"createdBy,omitempty"`
 	CreatedVia     string             `json:"createdVia,omitempty"` // "web", "agent", "autopilot"
 	AutopilotID    string             `json:"autopilotId,omitempty"`
+	Archived       bool               `json:"archived,omitempty"`
+	PurgedAt       *time.Time         `json:"purgedAt,omitempty"`
+	PurgeReason    string             `json:"purgeReason,omitempty"`
 	Error          string             `json:"error,omitempty"`
 	CreatedAt      time.Time          `json:"createdAt"`
 	CompletedAt    *time.Time         `json:"completedAt,omitempty"`
@@ -701,25 +704,29 @@ type RenderJob struct {
 
 // JobSummary is a compact, truncation-proof representation returned by GET /api/jobs?summary=1.
 type JobSummary struct {
-	ID            string     `json:"id"`
-	JobType       string     `json:"jobType,omitempty"`
-	ProjectID     string     `json:"projectId,omitempty"`
-	CampaignName  string     `json:"campaignName,omitempty"`
-	Title         string     `json:"title"`
-	Status        string     `json:"status"`
-	Stage         string     `json:"stage"`
-	Progress      float64    `json:"progress"`
-	Speed         string     `json:"speed,omitempty"`
-	OutputFile    string     `json:"outputFile,omitempty"`
-	FileSizeBytes int64      `json:"fileSizeBytes,omitempty"`
-	FinalDuration float64    `json:"finalDuration,omitempty"`
-	ReviewStatus  string     `json:"reviewStatus,omitempty"`
-	CreatedByID   string     `json:"createdById,omitempty"`
-	CreatedBy     string     `json:"createdBy,omitempty"`
-	CreatedVia    string     `json:"createdVia,omitempty"`
-	Error         string     `json:"error,omitempty"`
-	CreatedAt     time.Time  `json:"createdAt"`
-	CompletedAt   *time.Time `json:"completedAt,omitempty"`
+	ID              string     `json:"id"`
+	JobType         string     `json:"jobType,omitempty"`
+	ProjectID       string     `json:"projectId,omitempty"`
+	CampaignName    string     `json:"campaignName,omitempty"`
+	Title           string     `json:"title"`
+	Status          string     `json:"status"`
+	Stage           string     `json:"stage"`
+	Progress        float64    `json:"progress"`
+	Speed           string     `json:"speed,omitempty"`
+	OutputFile      string     `json:"outputFile,omitempty"`
+	FileSizeBytes   int64      `json:"fileSizeBytes,omitempty"`
+	FinalDuration   float64    `json:"finalDuration,omitempty"`
+	ReviewStatus    string     `json:"reviewStatus,omitempty"`
+	Archived        bool       `json:"archived,omitempty"`
+	PurgedAt        *time.Time `json:"purgedAt,omitempty"`
+	PurgeEligibleAt *time.Time `json:"purgeEligibleAt,omitempty"`
+	PurgeProtected  bool       `json:"purgeProtected,omitempty"`
+	CreatedByID     string     `json:"createdById,omitempty"`
+	CreatedBy       string     `json:"createdBy,omitempty"`
+	CreatedVia      string     `json:"createdVia,omitempty"`
+	Error           string     `json:"error,omitempty"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	CompletedAt     *time.Time `json:"completedAt,omitempty"`
 }
 
 // TeamMember represents a team user with their own personal web Access Key AND personal Muse Agent Key.
@@ -787,7 +794,8 @@ type AppSettings struct {
 	OutputDir           string  `json:"outputDir"`           // Default E:\klipforge\outputs
 	NotifyWebhookURL    string  `json:"notifyWebhookUrl"`    // Optional Discord/n8n webhook for render done/fail & engine up/down
 	MinFreeDiskGB              float64    `json:"minFreeDiskGb"`                        // Block new renders below this free GB threshold (default 2.0)
-	OutputRetentionDays        int        `json:"outputRetentionDays"`                  // Optional cleanup threshold in days (0 = manual)
+	OutputRetentionDays        int        `json:"outputRetentionDays"`                  // Optional cleanup threshold in days for non-approved clips (0 = manual)
+	ApprovedRetentionDays      int        `json:"approvedRetentionDays,omitempty"`      // Optional cleanup threshold in days for approved clips (0 = never auto-purged / protected)
 	DisableAgentTrendingImport bool       `json:"disableAgentTrendingImport,omitempty"` // Owner toggle to block agent trending audio imports (default false = enabled)
 	CooldownUntil              *time.Time `json:"cooldownUntil,omitempty"`              // Optional engine cooldown timestamp for live status strip countdown
 	SAUPath                    string     `json:"sauPath,omitempty"`                    // Path to social-auto-upload (sau) CLI sidecar

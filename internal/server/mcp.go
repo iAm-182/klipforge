@@ -134,6 +134,17 @@ var mcpTools = []mcpToolDef{
 		}, "projectId"),
 	},
 	{
+		Name:        "klipforge_get_frames",
+		Description: "Extract n strict verified video frames (never poster/thumbnail fallback) inside [start, end] with per-frame MD5 and distinctness check before rendering.",
+		InputSchema: schemaObj(map[string]interface{}{
+			"projectId":     propStr("Project ID"),
+			"start":         propNum("Start second of range"),
+			"end":           propNum("End second of range"),
+			"n":             propInt("Number of frames to extract (default 3, max 8)"),
+			"includeBase64": propBool("Set true to include base64 JPEG data per frame"),
+		}, "projectId"),
+	},
+	{
 		Name:        "klipforge_detect_scenes",
 		Description: "Detect shot boundaries (PySceneDetect or FFmpeg scene fallback) and snap project candidates cleanly onto real cuts.",
 		InputSchema: schemaObj(map[string]interface{}{
@@ -697,6 +708,27 @@ func (s *Server) dispatchMCPTool(outer *http.Request, name string, args map[stri
 				}
 			}
 		}
+		return formatMCPResult(code, body), nil
+
+	case "klipforge_get_frames":
+		pid := strArg("projectId")
+		if pid == "" {
+			return nil, &mcpError{Code: -32602, Message: "Missing required argument: projectId"}
+		}
+		qv := url.Values{}
+		for _, key := range []string{"start", "end", "n"} {
+			if val := strArg(key); val != "" {
+				qv.Set(key, val)
+			}
+		}
+		if incB64, ok := boolArg("includeBase64"); ok && incB64 {
+			qv.Set("includeBase64", "1")
+		}
+		target := "/api/projects/" + url.PathEscape(pid) + "/frames"
+		if enc := qv.Encode(); enc != "" {
+			target += "?" + enc
+		}
+		code, body := invoke(http.MethodGet, target, map[string]string{"id": pid}, nil, s.handleGetProjectFrames)
 		return formatMCPResult(code, body), nil
 
 	case "klipforge_detect_scenes":

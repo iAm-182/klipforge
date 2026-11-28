@@ -52,6 +52,9 @@ type Server struct {
 	cacheMu    sync.RWMutex
 	rawSignals map[string]*cachedSignals
 	cacheOrder []string
+
+	// Short-window POST idempotency cache (60s) to prevent duplicate render/post-edit jobs on proxy retries
+	idempotency *idempotencyCache
 }
 
 var validCampaignIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
@@ -102,6 +105,7 @@ func New(st *store.Store, d *deps.Manager, broker *events.Broker) *Server {
 		AgentKey:    agentKey,
 		closeCancel: srvCancel,
 		rawSignals:  make(map[string]*cachedSignals),
+		idempotency: newIdempotencyCache(defaultIdempotencyTTL),
 	}
 	s.Autopilot = autopilot.NewScheduler(st, yt, wp, broker, s.analyzeSyncFast)
 	s.Cookies = youtube.NewCookieKeeper(d, st.GetSettings)
@@ -306,6 +310,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/projects/{id}/scan-livechat", s.handleScanLiveChat)
 	mux.HandleFunc("POST /api/projects/{id}/storyboard", s.handleSampleStoryboard)
 	mux.HandleFunc("GET /api/projects/{id}/storyboard/{filename}", s.handleServeStoryboard)
+	mux.HandleFunc("GET /api/projects/{id}/frames", s.handleGetProjectFrames)
+	mux.HandleFunc("GET /api/projects/{id}/frames/{filename}", s.handleServeExtractedFrame)
 	mux.HandleFunc("POST /api/projects/{id}/download-full", s.handleDownloadFull)
 	mux.HandleFunc("POST /api/projects/{id}/grab-frame", s.handleGrabFrame)
 	mux.HandleFunc("POST /api/projects/{id}/verify-frames", s.handleVerifyCandidateFrames)
@@ -342,8 +348,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/publish/accounts", s.handleSavePublishAccount)
 	mux.HandleFunc("DELETE /api/publish/accounts/{id}", s.handleDeletePublishAccount)
 	mux.HandleFunc("POST /api/jobs/{id}/retry", s.handleRetryJob)
+	mux.HandleFunc("POST /api/jobs/{id}/archive", s.handleArchiveJob)
 	mux.HandleFunc("DELETE /api/jobs/{id}", s.handleDeleteJob)
 	mux.HandleFunc("GET /api/jobs/{id}/video", s.handleServeJobVideo)
+	mux.HandleFunc("GET /api/jobs/{id}/download", s.handleDownloadJobOutput)
 
 	// Autonomous Scheduler / Autopilot (n8n-style HITL workflow)
 	mux.HandleFunc("GET /api/autopilot", s.handleListAutopilots)
@@ -517,9 +525,16 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 }
 
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {
-	w.Header().Set("Content-Type", "application/json")
+	b, err := json.Marshal(data)
+	if err != nil {
+		b = []byte(`{"error":"gagal encode JSON"}`)
+		status = http.StatusInternalServerError
+	}
+	b = append(b, '\n')
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(data)
+	_, _ = w.Write(b)
 }
 
 func writeErr(w http.ResponseWriter, status int, msg string) {
@@ -1339,14 +1354,41 @@ func (s *Server) handleSearchTranscript(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+func (s *Server) lookupIdempotentJob(key string) (*model.RenderJob, bool) {
+	if s.idempotency == nil || key == "" {
+		return nil, false
+	}
+	jobID, ok := s.idempotency.get(key)
+	if !ok {
+		return nil, false
+	}
+	job, exists := s.Store.GetJob(jobID)
+	if !exists || job.Status == "error" || job.Status == "canceled" {
+		s.idempotency.remove(key)
+		return nil, false
+	}
+	return job, true
+}
+
 func (s *Server) handleRenderCompile(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
+	rawBody, err := readRequestBodyLimited(w, r, 2<<20)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "Gagal membaca body compile")
+		return
+	}
+	idemKey := buildIdempotencyKey(p.ID, r.Method, r.URL.Path, r.Header.Get("Idempotency-Key"), rawBody)
+	if existing, ok := s.lookupIdempotentJob(idemKey); ok {
+		w.Header().Set("X-Idempotent-Replay", "true")
+		writeJSON(w, http.StatusAccepted, existing)
+		return
+	}
 	if err := s.checkMemberQueueLimit(p); err != nil {
 		writeErr(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
 	var opts model.CompileOptions
-	if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
+	if err := json.Unmarshal(rawBody, &opts); err != nil {
 		writeErr(w, http.StatusBadRequest, "Format JSON compile tidak valid")
 		return
 	}
@@ -1359,6 +1401,7 @@ func (s *Server) handleRenderCompile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.idempotency.set(idemKey, job.ID)
 	writeJSON(w, http.StatusAccepted, job)
 }
 
@@ -1524,6 +1567,78 @@ func (s *Server) handleDownloadFull(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, proj)
 }
 
+// grabStrictFrameForProject extracts a real video frame strictly via FFmpeg (NEVER poster/thumbnail fallback).
+// Automatically refreshes expired YouTube stream URLs (preferring HLS m3u8 for reliable multi-hour VOD seeking).
+func (s *Server) grabStrictFrameForProject(ctx context.Context, proj *model.Project, seekSec float64, destJPG string) (youtube.FrameGrabResult, error) {
+	if proj == nil {
+		return youtube.FrameGrabResult{}, fmt.Errorf("project kosong")
+	}
+	if seekSec < 0 {
+		seekSec = 0
+	}
+	if proj.DurationSec > 0 && seekSec > proj.DurationSec+1.0 {
+		return youtube.FrameGrabResult{}, fmt.Errorf("seekSec %.2fs melebihi durasi video %.2fs", seekSec, proj.DurationSec)
+	}
+	if proj.LocalVideoPath != "" && pathExists(proj.LocalVideoPath) {
+		res, err := s.YT.GrabVideoFrameStrict(ctx, proj.LocalVideoPath, seekSec, destJPG)
+		if err != nil {
+			return youtube.FrameGrabResult{}, err
+		}
+		res.Source = "local"
+		return res, nil
+	}
+
+	cs := s.loadCachedSignals(proj)
+	s.cacheMu.RLock()
+	streamURL := cs.StreamURL
+	s.cacheMu.RUnlock()
+
+	var lastErr error
+	if streamURL != "" {
+		res, err := s.YT.GrabVideoFrameStrict(ctx, streamURL, seekSec, destJPG)
+		if err == nil {
+			res.Source = "stream"
+			return res, nil
+		}
+		lastErr = err
+	}
+
+	if strings.TrimSpace(proj.SourceURL) != "" {
+		settings := s.Store.GetSettings()
+		// Prefer ResolveStreamPair (HLS m3u8 first) which seeks multi-hour VODs cleanly without DASH 403/EOF.
+		if pair, perr := s.YT.ResolveStreamPair(ctx, proj.SourceURL, settings); perr == nil && pair != nil && pair.VideoURL != "" && pair.VideoURL != streamURL {
+			s.cacheMu.Lock()
+			cs.StreamURL = pair.VideoURL
+			s.cacheMu.Unlock()
+			streamURL = pair.VideoURL
+			res, gerr := s.YT.GrabVideoFrameStrict(ctx, pair.VideoURL, seekSec, destJPG)
+			if gerr == nil {
+				res.Source = "hls_refreshed"
+				return res, nil
+			}
+			lastErr = gerr
+		}
+		if meta, merr := s.YT.FetchMetadata(ctx, proj.SourceURL, settings); merr == nil && meta != nil && meta.StreamURL != "" && meta.StreamURL != streamURL {
+			s.cacheMu.Lock()
+			cs.StreamURL = meta.StreamURL
+			s.cacheMu.Unlock()
+			res, gerr := s.YT.GrabVideoFrameStrict(ctx, meta.StreamURL, seekSec, destJPG)
+			if gerr == nil {
+				res.Source = "stream_refreshed"
+				return res, nil
+			}
+			lastErr = gerr
+		} else if merr != nil && lastErr == nil {
+			lastErr = merr
+		}
+	}
+
+	if lastErr == nil {
+		lastErr = fmt.Errorf("sumber video / stream URL tidak tersedia")
+	}
+	return youtube.FrameGrabResult{}, lastErr
+}
+
 func (s *Server) handleGrabFrame(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	proj, ok := s.Store.GetProject(id)
@@ -1535,35 +1650,36 @@ func (s *Server) handleGrabFrame(w http.ResponseWriter, r *http.Request) {
 		SeekSec float64 `json:"seekSec"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.SeekSec < 0 {
+		req.SeekSec = 0
+	}
 
 	framePath := filepath.Join(s.Store.ProjectDir(proj.ID), "preview.jpg")
-	if proj.LocalVideoPath != "" {
-		if err := s.YT.GrabFrameFromLocalFile(r.Context(), proj.LocalVideoPath, req.SeekSec, framePath); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	} else {
-		cs := s.loadCachedSignals(proj)
-		s.cacheMu.RLock()
-		streamURL := cs.StreamURL
-		s.cacheMu.RUnlock()
-		if streamURL == "" {
-			if meta, err := s.YT.FetchMetadata(r.Context(), proj.SourceURL, s.Store.GetSettings()); err == nil {
-				streamURL = meta.StreamURL
-				s.cacheMu.Lock()
-				cs.StreamURL = streamURL
-				s.cacheMu.Unlock()
-			}
-		}
-		if err := s.YT.GrabPreviewFrame(r.Context(), streamURL, proj.ThumbnailURL, req.SeekSec, framePath); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
+	res, err := s.grabStrictFrameForProject(r.Context(), proj, req.SeekSec, framePath)
+	if err != nil {
+		s.Broker.Log("grab-frame", "warn", fmt.Sprintf("grab-frame project=%s seek=%.2fs result=error detail=%s", proj.ID, req.SeekSec, err.Error()))
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]interface{}{
+			"error":     "no_frame_at_seek",
+			"detail":    err.Error(),
+			"projectId": proj.ID,
+			"seekSec":   req.SeekSec,
+			"isPoster":  false,
+		})
+		return
 	}
+
 	proj.PreviewFrame = framePath
 	_ = s.Store.SaveProject(proj)
-	writeJSON(w, http.StatusOK, map[string]string{
-		"url": fmt.Sprintf("/api/projects/%s/preview-frame?t=%d", proj.ID, time.Now().UnixNano()),
+	s.Broker.Log("grab-frame", "info", fmt.Sprintf("grab-frame project=%s seek=%.2fs result=frame source=%s md5=%s bytes=%d", proj.ID, req.SeekSec, res.Source, res.MD5, res.Bytes))
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":        true,
+		"url":       fmt.Sprintf("/api/projects/%s/preview-frame?t=%d", proj.ID, time.Now().UnixNano()),
+		"projectId": proj.ID,
+		"seekSec":   req.SeekSec,
+		"isPoster":  false,
+		"md5":       res.MD5,
+		"bytes":     res.Bytes,
+		"source":    res.Source,
 	})
 }
 
@@ -1735,8 +1851,20 @@ func (s *Server) handleServePreviewFrame(w http.ResponseWriter, r *http.Request)
 		http.NotFound(w, r)
 		return
 	}
+	f, err := os.Open(proj.PreviewFrame)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "no-store")
-	http.ServeFile(w, r, proj.PreviewFrame)
+	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
 }
 
 func (s *Server) handleServeProjectVideo(w http.ResponseWriter, r *http.Request) {
@@ -1815,28 +1943,34 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 
 	// Compact truncation-proof ?summary=1 mode (ideal for Muse polling & fast mobile loads!)
 	if q.Get("summary") == "1" || strings.EqualFold(q.Get("summary"), "true") {
+		cfg := s.Store.GetSettings()
 		summaries := make([]model.JobSummary, 0, len(page))
 		for _, j := range page {
+			purgeEligibleAt, purgeProtected := computeJobPurgeMeta(j, cfg)
 			summaries = append(summaries, model.JobSummary{
-				ID:            j.ID,
-				JobType:       j.JobType,
-				ProjectID:     j.ProjectID,
-				CampaignName:  j.CampaignName,
-				Title:         j.Title,
-				Status:        j.Status,
-				Stage:         j.Stage,
-				Progress:      j.Progress,
-				Speed:         j.Speed,
-				OutputFile:    j.OutputFile,
-				FileSizeBytes: j.FileSizeBytes,
-				FinalDuration: j.FinalDuration,
-				ReviewStatus:  j.ReviewStatus,
-				CreatedByID:   j.CreatedByID,
-				CreatedBy:     j.CreatedBy,
-				CreatedVia:    j.CreatedVia,
-				Error:         j.Error,
-				CreatedAt:     j.CreatedAt,
-				CompletedAt:   j.CompletedAt,
+				ID:              j.ID,
+				JobType:         j.JobType,
+				ProjectID:       j.ProjectID,
+				CampaignName:    j.CampaignName,
+				Title:           j.Title,
+				Status:          j.Status,
+				Stage:           j.Stage,
+				Progress:        j.Progress,
+				Speed:           j.Speed,
+				OutputFile:      j.OutputFile,
+				FileSizeBytes:   j.FileSizeBytes,
+				FinalDuration:   j.FinalDuration,
+				ReviewStatus:    j.ReviewStatus,
+				Archived:        j.Archived,
+				PurgedAt:        j.PurgedAt,
+				PurgeEligibleAt: purgeEligibleAt,
+				PurgeProtected:  purgeProtected,
+				CreatedByID:     j.CreatedByID,
+				CreatedBy:       j.CreatedBy,
+				CreatedVia:      j.CreatedVia,
+				Error:           j.Error,
+				CreatedAt:       j.CreatedAt,
+				CompletedAt:     j.CompletedAt,
 			})
 		}
 		writeJSON(w, http.StatusOK, summaries)
@@ -1857,12 +1991,23 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRenderSingle(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
+	rawBody, err := readRequestBodyLimited(w, r, 2<<20)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "Gagal membaca body render options")
+		return
+	}
+	idemKey := buildIdempotencyKey(p.ID, r.Method, r.URL.Path, r.Header.Get("Idempotency-Key"), rawBody)
+	if existing, ok := s.lookupIdempotentJob(idemKey); ok {
+		w.Header().Set("X-Idempotent-Replay", "true")
+		writeJSON(w, http.StatusAccepted, existing)
+		return
+	}
 	if err := s.checkMemberQueueLimit(p); err != nil {
 		writeErr(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
 	var opts model.RenderOptions
-	if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
+	if err := json.Unmarshal(rawBody, &opts); err != nil {
 		writeErr(w, http.StatusBadRequest, "Format render options tidak valid")
 		return
 	}
@@ -1879,6 +2024,7 @@ func (s *Server) handleRenderSingle(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.idempotency.set(idemKey, job.ID)
 	writeJSON(w, http.StatusAccepted, job)
 }
 
@@ -1950,13 +2096,24 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePostEditJob(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
+	rawBody, err := readRequestBodyLimited(w, r, 2<<20)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "Gagal membaca body post-edit")
+		return
+	}
+	idemKey := buildIdempotencyKey(p.ID, r.Method, r.URL.Path, r.Header.Get("Idempotency-Key"), rawBody)
+	if existing, ok := s.lookupIdempotentJob(idemKey); ok {
+		w.Header().Set("X-Idempotent-Replay", "true")
+		writeJSON(w, http.StatusAccepted, existing)
+		return
+	}
 	if err := s.checkMemberQueueLimit(p); err != nil {
 		writeErr(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
 	id := r.PathValue("id")
 	var opts model.PostEditOptions
-	if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
+	if err := json.Unmarshal(rawBody, &opts); err != nil {
 		writeErr(w, http.StatusBadRequest, "Format JSON edit manual tidak valid")
 		return
 	}
@@ -1970,6 +2127,7 @@ func (s *Server) handlePostEditJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.idempotency.set(idemKey, job.ID)
 	writeJSON(w, http.StatusAccepted, job)
 }
 
@@ -2037,16 +2195,174 @@ func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
+func safeDownloadFilename(raw, fallback string) string {
+	name := filepath.Base(strings.TrimSpace(raw))
+	name = strings.ReplaceAll(name, `"`, "")
+	name = strings.ReplaceAll(name, "\r", "")
+	name = strings.ReplaceAll(name, "\n", "")
+	if name == "" || name == "." || name == ".." {
+		name = fallback
+	}
+	if !strings.HasSuffix(strings.ToLower(name), ".mp4") {
+		name += ".mp4"
+	}
+	return name
+}
+
+func computeJobPurgeMeta(j *model.RenderJob, cfg model.AppSettings) (purgeEligibleAt *time.Time, protected bool) {
+	if j == nil {
+		return nil, true
+	}
+	if j.Archived {
+		return nil, true
+	}
+	if j.ReviewStatus == "approved" {
+		if cfg.ApprovedRetentionDays <= 0 {
+			return nil, true
+		}
+		t := j.CreatedAt.Add(time.Duration(cfg.ApprovedRetentionDays) * 24 * time.Hour)
+		return &t, false
+	}
+	if cfg.OutputRetentionDays <= 0 {
+		return nil, true
+	}
+	t := j.CreatedAt.Add(time.Duration(cfg.OutputRetentionDays) * 24 * time.Hour)
+	return &t, false
+}
+
+func writePurgedGone(w http.ResponseWriter, job *model.RenderJob) {
+	purgedAt := time.Now().UTC()
+	if job.PurgedAt != nil {
+		purgedAt = job.PurgedAt.UTC()
+	} else if job.CompletedAt != nil {
+		purgedAt = job.CompletedAt.UTC()
+	} else if !job.CreatedAt.IsZero() {
+		purgedAt = job.CreatedAt.UTC()
+	}
+	reason := strings.TrimSpace(job.PurgeReason)
+	if reason == "" {
+		reason = "retention_or_missing_on_disk"
+	}
+	writeJSON(w, http.StatusGone, map[string]interface{}{
+		"error":       "output_purged",
+		"jobId":       job.ID,
+		"purgedAt":    purgedAt.Format(time.RFC3339),
+		"purgeDate":   purgedAt.Format("2006-01-02"),
+		"purgeReason": reason,
+		"message":     fmt.Sprintf("File MP4 output untuk job %s sudah ter-purge (%s)", job.ID, purgedAt.Format("2006-01-02")),
+	})
+}
+
+// handleArchiveJob toggles archived protection on a job (Owner/QC only) so CleanupStorage never purges it.
+// Does NOT modify reviewStatus.
+func (s *Server) handleArchiveJob(w http.ResponseWriter, r *http.Request) {
+	p := getPrincipal(r)
+	if p.Role != "owner" && p.Role != "admin" && p.Role != "qc" {
+		writeErr(w, http.StatusForbidden, "Forbidden: hanya Owner atau QC yang boleh mengarsipkan klip")
+		return
+	}
+	id := r.PathValue("id")
+	var req struct {
+		Archived *bool `json:"archived"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	updated, ok := s.Store.UpdateJob(id, func(j *model.RenderJob) {
+		if req.Archived != nil {
+			j.Archived = *req.Archived
+		} else {
+			j.Archived = !j.Archived
+		}
+	})
+	if !ok {
+		writeErr(w, http.StatusNotFound, "Job tidak ditemukan")
+		return
+	}
+	s.Broker.Publish("job_update", updated)
+	purgeAt, prot := computeJobPurgeMeta(updated, s.Store.GetSettings())
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":              true,
+		"jobId":           updated.ID,
+		"archived":        updated.Archived,
+		"purgeProtected":  prot,
+		"purgeEligibleAt": purgeAt,
+	})
+}
+
+// handleDownloadJobOutput streams the completed MP4 output file with Content-Disposition: attachment
+// and full HTTP Range resume support (http.ServeContent). Returns 410 Gone + purgedAt if output was purged.
+func (s *Server) handleDownloadJobOutput(w http.ResponseWriter, r *http.Request) {
+	job, ok := s.Store.GetJob(r.PathValue("id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "Job tidak ditemukan")
+		return
+	}
+	if job.PurgedAt != nil {
+		writePurgedGone(w, job)
+		return
+	}
+	if job.Status != "done" {
+		writeErr(w, http.StatusConflict, fmt.Sprintf("Job belum selesai dirender (status: %s)", job.Status))
+		return
+	}
+	if job.OutputPath == "" || !pathExists(job.OutputPath) {
+		writePurgedGone(w, job)
+		return
+	}
+	f, err := os.Open(job.OutputPath)
+	if err != nil {
+		writePurgedGone(w, job)
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		writePurgedGone(w, job)
+		return
+	}
+
+	fileName := safeDownloadFilename(job.OutputFile, job.ID+".mp4")
+	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fileName))
+	w.Header().Set("Cache-Control", "private, no-store")
+	http.ServeContent(w, r, fileName, fi.ModTime(), f)
+}
+
 func (s *Server) handleServeJobVideo(w http.ResponseWriter, r *http.Request) {
 	job, ok := s.Store.GetJob(r.PathValue("id"))
-	if !ok || job.OutputPath == "" {
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	if r.URL.Query().Get("download") == "1" {
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, job.OutputFile))
+	if job.PurgedAt != nil {
+		writePurgedGone(w, job)
+		return
 	}
-	http.ServeFile(w, r, job.OutputPath)
+	if job.OutputPath == "" || !pathExists(job.OutputPath) {
+		if job.Status == "done" {
+			writePurgedGone(w, job)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	f, err := os.Open(job.OutputPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "video/mp4")
+	if r.URL.Query().Get("download") == "1" {
+		fileName := safeDownloadFilename(job.OutputFile, job.ID+".mp4")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fileName))
+	}
+	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
 }
 
 func saveAudioCache(projDir string, energy []float64) {

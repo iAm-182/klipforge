@@ -308,15 +308,18 @@ func (s *Server) handleSampleStoryboard(w http.ResponseWriter, r *http.Request) 
 		res.FileName, "info")
 
 	out := map[string]interface{}{
-		"ok":        true,
-		"projectId": proj.ID,
-		"fileName":  res.FileName,
-		"imageUrl":  fmt.Sprintf("/api/projects/%s/storyboard/%s", proj.ID, res.FileName),
-		"width":     res.Width,
-		"height":    res.Height,
-		"cols":      res.Cols,
-		"rows":      res.Rows,
-		"frames":    res.Frames,
+		"ok":                      true,
+		"projectId":               proj.ID,
+		"fileName":                res.FileName,
+		"imageUrl":                fmt.Sprintf("/api/projects/%s/storyboard/%s", proj.ID, res.FileName),
+		"width":                   res.Width,
+		"height":                  res.Height,
+		"cols":                    res.Cols,
+		"rows":                    res.Rows,
+		"frames":                  res.Frames,
+		"failedCount":             res.FailedCount,
+		"uniqueFrameCount":        res.UniqueFrameCount,
+		"duplicateFramesDetected": res.DuplicateFramesDetected,
 	}
 	if req.IncludeBase64 {
 		if raw, rerr := os.ReadFile(res.FilePath); rerr == nil && len(raw) > 0 {
@@ -335,11 +338,185 @@ func (s *Server) handleServeStoryboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := filepath.Join(s.Store.ProjectDir(id), "storyboards", fn)
-	if !pathExists(p) {
+	f, err := os.Open(p)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
-	http.ServeFile(w, r, p)
+	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+}
+
+// handleGetProjectFrames extracts n real video frames across [start, end] using U-01 strict anti-poster grabbing
+// so agents & reviewers can verify distinct gameplay frames (MD5 checked) before rendering (U-07).
+func (s *Server) handleGetProjectFrames(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	proj, ok := s.Store.GetProject(id)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "Project tidak ditemukan")
+		return
+	}
+	q := r.URL.Query()
+	startSec, _ := strconv.ParseFloat(strings.TrimSpace(q.Get("start")), 64)
+	endSec, _ := strconv.ParseFloat(strings.TrimSpace(q.Get("end")), 64)
+	n, _ := strconv.Atoi(strings.TrimSpace(q.Get("n")))
+	if n <= 0 {
+		n = 3
+	}
+	if n > 8 {
+		n = 8
+	}
+	if startSec < 0 {
+		startSec = 0
+	}
+	if endSec <= startSec {
+		if proj.DurationSec > startSec+2 {
+			endSec = startSec + 30
+			if endSec > proj.DurationSec-0.5 {
+				endSec = proj.DurationSec - 0.5
+			}
+		} else {
+			endSec = startSec + 10
+		}
+	}
+	includeB64 := q.Get("includeBase64") == "1" || strings.EqualFold(q.Get("includeBase64"), "true")
+
+	timestamps := renderer.PickStoryboardTimestamps(proj.DurationSec, startSec, endSec, n, nil, nil)
+	if len(timestamps) == 0 {
+		timestamps = []float64{startSec}
+	}
+
+	framesDir := filepath.Join(s.Store.ProjectDir(proj.ID), "frames")
+	_ = os.MkdirAll(framesDir, 0o755)
+	batchID := time.Now().UnixNano()
+
+	type verifiedFrame struct {
+		Index      int     `json:"index"`
+		SeekSec    float64 `json:"seekSec"`
+		TimeText   string  `json:"timeText"`
+		OK         bool    `json:"ok"`
+		IsOriginal bool    `json:"isOriginal"`
+		IsPoster   bool    `json:"isPoster"`
+		MD5        string  `json:"md5,omitempty"`
+		Bytes      int64   `json:"bytes,omitempty"`
+		Source     string  `json:"source,omitempty"`
+		ImageURL   string  `json:"imageUrl,omitempty"`
+		Base64     string  `json:"base64,omitempty"`
+		Error      string  `json:"error,omitempty"`
+	}
+
+	frames := make([]verifiedFrame, 0, len(timestamps))
+	uniqueMD5 := make(map[string]bool)
+	okCount := 0
+	failedCount := 0
+
+	formatClock := func(sec float64) string {
+		s := int(sec + 0.5)
+		if s < 0 {
+			s = 0
+		}
+		h := s / 3600
+		m := (s % 3600) / 60
+		rem := s % 60
+		if h > 0 {
+			return fmt.Sprintf("%d:%02d:%02d", h, m, rem)
+		}
+		return fmt.Sprintf("%02d:%02d", m, rem)
+	}
+
+	for i, sec := range timestamps {
+		fn := fmt.Sprintf("vf_%d_%02d.jpg", batchID, i)
+		dest := filepath.Join(framesDir, fn)
+		res, err := s.grabStrictFrameForProject(r.Context(), proj, sec, dest)
+		if err != nil {
+			failedCount++
+			frames = append(frames, verifiedFrame{
+				Index:      i,
+				SeekSec:    sec,
+				TimeText:   formatClock(sec),
+				OK:         false,
+				IsOriginal: false,
+				IsPoster:   false,
+				Error:      err.Error(),
+			})
+			continue
+		}
+		okCount++
+		if res.MD5 != "" {
+			uniqueMD5[res.MD5] = true
+		}
+		vf := verifiedFrame{
+			Index:      i,
+			SeekSec:    sec,
+			TimeText:   formatClock(sec),
+			OK:         true,
+			IsOriginal: true,
+			IsPoster:   false,
+			MD5:        res.MD5,
+			Bytes:      res.Bytes,
+			Source:     res.Source,
+			ImageURL:   fmt.Sprintf("/api/projects/%s/frames/%s", proj.ID, fn),
+		}
+		if includeB64 {
+			if raw, rerr := os.ReadFile(dest); rerr == nil && len(raw) > 0 {
+				vf.Base64 = base64.StdEncoding.EncodeToString(raw)
+			}
+		}
+		frames = append(frames, vf)
+	}
+
+	allDistinct := okCount >= 2 && len(uniqueMD5) == okCount
+	verified := okCount >= 2 && len(uniqueMD5) >= 2
+	if len(timestamps) == 1 && okCount == 1 {
+		allDistinct = true
+		verified = true
+	}
+
+	s.Broker.Log("frames", "info", fmt.Sprintf("frames project=%s range=%.1f-%.1fs ok=%d/%d uniqueMd5=%d verified=%v",
+		proj.ID, startSec, endSec, okCount, len(timestamps), len(uniqueMD5), verified))
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":             okCount > 0,
+		"projectId":      proj.ID,
+		"startSec":       startSec,
+		"endSec":         endSec,
+		"requested":      len(timestamps),
+		"okCount":        okCount,
+		"failedCount":    failedCount,
+		"uniqueMd5Count": len(uniqueMD5),
+		"allDistinct":    allDistinct,
+		"verified":       verified,
+		"frames":         frames,
+	})
+}
+
+func (s *Server) handleServeExtractedFrame(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	fn := filepath.Base(strings.TrimSpace(r.PathValue("filename")))
+	if fn == "" || fn == "." || fn == ".." || !strings.HasSuffix(strings.ToLower(fn), ".jpg") {
+		http.NotFound(w, r)
+		return
+	}
+	p := filepath.Join(s.Store.ProjectDir(id), "frames", fn)
+	f, err := os.Open(p)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
 }

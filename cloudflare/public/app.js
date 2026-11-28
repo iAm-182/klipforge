@@ -2049,15 +2049,40 @@
       card.dataset.jobId = j.id;
 
       const comp = j.compliance || {};
+      const effWm = Boolean(comp.watermarkApplied || (j.jobType === 'post_edit' && j.status === 'done' && j.postEditOpts?.watermark?.enabled));
       const compBadges = [];
-      if (comp.watermarkApplied) compBadges.push('<span class="comp-ok">✅ Watermark</span>');
+      if (effWm) compBadges.push('<span class="comp-ok">✅ Watermark</span>');
       if (comp.outroApplied) compBadges.push('<span class="comp-ok">✅ Outro 3s (Bersih)</span>');
       if (comp.hasValueAdd) compBadges.push('<span class="comp-ok">✅ Value-Add Edit</span>');
       if (comp.hashtagsReady) compBadges.push('<span class="comp-ok">✅ Hashtag Wajib</span>');
       (comp.warnings || []).forEach((w) => compBadges.push(`<span class="comp-warn">⚠️ ${escapeHtml(w)}</span>`));
 
+      // U-05 Purge / Archive visibility badge
+      const retDays = Number(state.settings?.outputRetentionDays || 0);
+      const appRetDays = Number(state.settings?.approvedRetentionDays || 0);
+      let purgeBadgeHtml = '';
+      if (j.purgedAt) {
+        const pd = new Date(j.purgedAt).toLocaleDateString('id-ID', { day: '2-digit', month: 'short' });
+        purgeBadgeHtml = `<span class="comp-warn" title="Output MP4 sudah dibersihkan">🗑️ Purged ${escapeHtml(pd)}</span>`;
+      } else if (j.archived) {
+        purgeBadgeHtml = '<span class="comp-ok" title="Diarsipkan — kebal cleanup otomatis">🛡️ Arsip (Kebal Purge)</span>';
+      } else if (j.reviewStatus === 'approved' && appRetDays <= 0) {
+        purgeBadgeHtml = '<span class="comp-ok" title="Klip approved dilindungi dari purge">🛡️ Approved (Kebal Purge)</span>';
+      } else if (j.status === 'done' && j.createdAt) {
+        const dLimit = j.reviewStatus === 'approved' ? appRetDays : retDays;
+        if (dLimit > 0) {
+          const expMs = new Date(j.createdAt).getTime() + dLimit * 86400000;
+          const expStr = new Date(expMs).toLocaleDateString('id-ID', { day: '2-digit', month: 'short' });
+          const hoursLeft = (expMs - Date.now()) / 3600000;
+          const cls = hoursLeft <= 24 ? 'comp-warn' : 'comp-ok';
+          purgeBadgeHtml = `<span class="${cls}" title="Batas retensi cleanup (${dLimit} hari)">⏳ Purge ≥ ${escapeHtml(expStr)}</span>`;
+        }
+      }
+      if (purgeBadgeHtml) compBadges.push(purgeBadgeHtml);
+
       const posterAttr = (j.coverFrameUrl || j.peekFrameUrl) ? ` poster="${escapeAttr(j.coverFrameUrl || j.peekFrameUrl)}"` : '';
-      const videoHtml = j.status === 'done'
+      const hasPlayableOut = j.status === 'done' && !j.purgedAt;
+      const videoHtml = hasPlayableOut
         ? `<video class="job-video" src="/api/jobs/${encodeURIComponent(j.id)}/video"${posterAttr} controls preload="metadata"></video>`
         : '';
 
@@ -2066,6 +2091,7 @@
         ? `${j.campaignName} · ${j.finalDuration ? j.finalDuration.toFixed(1) + 's' : ''} · ${fmtBytes(j.fileSizeBytes)}`
         : `${j.campaignName} · ${j.stage || j.status} ${j.speed ? '(' + j.speed + ')' : ''}`;
       const canDel = isOwnerRole() || (j.reviewStatus !== 'approved' && (state.user?.role === 'qc' || j.createdById === state.user?.id));
+      const canArchive = isOwnerRole() || state.user?.role === 'qc';
 
       card.innerHTML = `
         <div class="job-head">
@@ -2082,8 +2108,9 @@
         <div class="compliance-row">${compBadges.join('')}</div>
         ${j.postCaption ? `<div class="post-kit-box">${escapeHtml(j.postCaption)}</div>` : ''}
         <div class="job-actions">
-          ${j.status === 'done' ? `<a class="btn btn-xs btn-accent" href="/api/jobs/${encodeURIComponent(j.id)}/video?download=1">⬇️ Download MP4</a>` : ''}
-          ${j.status === 'done' ? `<button class="btn btn-xs btn-primary btn-edit-clip">✂️ Edit Manual (Trim &amp; +SFX)</button>` : ''}
+          ${hasPlayableOut ? `<a class="btn btn-xs btn-accent" href="/api/jobs/${encodeURIComponent(j.id)}/download">⬇️ Download MP4</a>` : ''}
+          ${hasPlayableOut && canArchive ? `<button class="btn btn-xs btn-secondary btn-archive-job" type="button">${j.archived ? '🔓 Lepas Arsip' : '🛡️ Arsipkan'}</button>` : ''}
+          ${hasPlayableOut ? `<button class="btn btn-xs btn-primary btn-edit-clip">✂️ Edit Manual (Trim &amp; +SFX)</button>` : ''}
           ${(j.compileOpts || (j.options && j.options.endSec > 0)) ? `<button class="btn btn-xs btn-secondary btn-reopen-vod" title="Buka lagi di Studio/Top-N untuk geser menit VOD asli">🔄 Edit Menit VOD</button>` : ''}
           ${j.postCaption ? `<button class="btn btn-xs btn-secondary btn-copy-cap">📋 Copy Caption + Hashtags</button>` : ''}
           ${j.hashtagLine ? `<button class="btn btn-xs btn-ghost btn-copy-hash">#️⃣ Copy Hashtags</button>` : ''}
@@ -2092,6 +2119,24 @@
           ${canDel ? `<button class="btn btn-xs btn-danger-ghost btn-del-job ml-auto">🗑️</button>` : ''}
         </div>
       `;
+
+      const archiveBtn = card.querySelector('.btn-archive-job');
+      if (archiveBtn) {
+        archiveBtn.addEventListener('click', async () => {
+          try {
+            const res = await api(`/api/jobs/${encodeURIComponent(j.id)}/archive`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ archived: !j.archived }),
+            });
+            j.archived = Boolean(res.archived);
+            toast(j.archived ? 'Klip diarsipkan (kebal purge).' : 'Status arsip dilepas.', 'ok');
+            renderJobs();
+          } catch (e) {
+            toast(e.message, 'err');
+          }
+        });
+      }
 
       const editClipBtn = card.querySelector('.btn-edit-clip');
       if (editClipBtn) editClipBtn.addEventListener('click', () => openPostEditModal(j));
@@ -2175,6 +2220,7 @@
       $('sOutputDir').value = s.outputDir || '';
       if ($('sMinFreeGb')) $('sMinFreeGb').value = s.minFreeDiskGb || 2.0;
       if ($('sRetentionDays')) $('sRetentionDays').value = s.outputRetentionDays || 0;
+      if ($('sApprovedRetentionDays')) $('sApprovedRetentionDays').value = s.approvedRetentionDays || 0;
       if ($('sNotifyWebhook')) $('sNotifyWebhook').value = s.notifyWebhookUrl || '';
       if ($('sDisableAgentTrendImport')) $('sDisableAgentTrendImport').checked = !!s.disableAgentTrendingImport;
       if ($('sSauPath')) $('sSauPath').value = s.sauPath || '';
@@ -2915,6 +2961,7 @@
       outputDir: $('sOutputDir').value.trim(),
       minFreeDiskGb: parseFloat($('sMinFreeGb')?.value || '2') || 2.0,
       outputRetentionDays: parseInt($('sRetentionDays')?.value || '0', 10) || 0,
+      approvedRetentionDays: parseInt($('sApprovedRetentionDays')?.value || '0', 10) || 0,
       notifyWebhookUrl: ($('sNotifyWebhook')?.value || '').trim(),
       disableAgentTrendingImport: Boolean($('sDisableAgentTrendImport')?.checked),
       sauPath: ($('sSauPath')?.value || '').trim(),

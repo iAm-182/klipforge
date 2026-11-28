@@ -1444,8 +1444,11 @@
             <label>Batas Aman Disk Minimum (GB)
               <input type="number" step="0.5" id="sMinFreeGb" class="input" min="0.5" max="100" value="2" />
             </label>
-            <label>Retensi Pembersihan Klip Lama (Hari, 0=manual)
+            <label>Retensi Pembersihan Klip Non-Approved (Hari, 0=manual)
               <input type="number" id="sRetentionDays" class="input" min="0" max="365" value="0" />
+            </label>
+            <label>Retensi Klip Approved (Hari, 0=kebal purge permanen)
+              <input type="number" id="sApprovedRetentionDays" class="input" min="0" max="365" value="0" />
             </label>
           </div>
           <label class="mt-12">🔔 Webhook Notifikasi Global — Discord / n8n (Render Selesai/Gagal &amp; Engine Up/Down)

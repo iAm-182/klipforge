@@ -43,6 +43,9 @@ func main() {
 		Addr:              addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		WriteTimeout:      0, // Explicit 0 so large MP4 downloads (161MB+) and SSE /api/events never drop mid-stream
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	printBanner(url, baseDir, depMgr)
